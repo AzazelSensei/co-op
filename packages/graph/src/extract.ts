@@ -12,8 +12,8 @@ import { createRequire } from 'node:module';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { brotliDecompressSync } from 'node:zlib';
-import { Language, Parser, type Node } from 'web-tree-sitter';
-import { commonNames, declaredFields, freeNames, importedFields, importedPythonFields, pythonFields, pythonSignature, repeated, signatures } from './fields.ts';
+import { Language, Parser, type Node, type Tree } from 'web-tree-sitter';
+import { commonNames, declaredFields, enumMembers, freeNames, importedFields, importedPythonFields, pythonFields, pythonSignature, repeated, signatures } from './fields.ts';
 import { extractGo } from './go.ts';
 import type { Check, FileInfo, ImportInfo, Signature, SymbolKind } from './model.ts';
 import { pythonModule } from './resolve.ts';
@@ -113,6 +113,9 @@ function readable(source: string, grammar: Grammar): string {
   return source.replace(/(?<!&)&(?![&=])/g, '|').replace(/\bexport type \*/g, 'export      *');
 }
 
+/** How long a text with an error in it may hold the parser, which some of them slow down a hundred times: after that it is one that cannot be read. Of processor time: on a busy machine the same text gives the same answer. */
+const MAX_BROKEN_MS = 300;
+
 let loading: Promise<Extractor> | null = null;
 const parsers = new Map<Grammar, Parser>();
 
@@ -137,12 +140,22 @@ export function loadExtractor(): Promise<Extractor> {
     await Parser.init({ locateFile: () => wasm('web-tree-sitter.wasm', 'web-tree-sitter') });
     return (path, source, check) => {
       const grammar = grammarOf(path);
-      let tree = grammar ? parsers.get(grammar)?.parse(source) : null;
-      if (grammar && tree?.rootNode.hasError) {
+      const parser = grammar && parsers.get(grammar);
+      if (!parser) return null;
+      const start = process.cpuUsage();
+      const parse = (text: string): Tree | null => {
+        // A text without an error is read to its end, however long it takes. A check answers null for one with an error: it need not wait.
+        const tree = parser.parse(text, null, { progressCallback: ({ hasError }) => hasError && (check !== undefined || process.cpuUsage(start).user > MAX_BROKEN_MS * 1000) });
+        // Or the next text is taken for the rest of this one.
+        if (!tree) parser.reset();
+        return tree;
+      };
+      let tree = parse(source);
+      if (!tree || tree.rootNode.hasError) {
         const again = readable(source, grammar);
         if (again !== source) {
-          tree.delete();
-          tree = parsers.get(grammar)?.parse(again);
+          tree?.delete();
+          tree = parse(again);
         }
       }
       if (!tree) return null;
@@ -303,6 +316,15 @@ function members(owner: string, body: Node, info: FileInfo, exported: boolean): 
   }
 }
 
+/** The names a variable or a pattern binds: `a`, `{ a, b: c = 1, ...d }`, `[a, [b]]`. */
+function boundNames(node: Node | null): string[] {
+  if (!node) return [];
+  if (node.type === 'identifier' || node.type === 'shorthand_property_identifier_pattern') return [node.text];
+  if (!node.type.endsWith('_pattern')) return [];
+  const part = node.childForFieldName('left') ?? node.childForFieldName('value');
+  return part ? boundNames(part) : named(node).flatMap(boundNames);
+}
+
 /**
  * Record what `node` declares. `outer` is the whole statement (with its `export`
  * and decorators), which is the range a developer thinks of as "the function".
@@ -315,11 +337,12 @@ function declare(node: Node, outer: Node, info: FileInfo, exported: boolean): st
     for (const declarator of declarators) {
       // An exported one is still this file's declaration; `references` picks its require() up as a use.
       if (!exported && requireInto(declarator, info)) continue;
-      const name = declarator.childForFieldName('name');
-      if (name?.type !== 'identifier') continue;
+      const bound = boundNames(declarator.childForFieldName('name'));
+      if (!bound.length) continue;
       const value = declarator.childForFieldName('value');
-      add(info, name.text, value && FUNCTION_VALUES.has(value.type) ? 'function' : 'variable', declarators.length === 1 ? outer : declarator, exported, declarator);
-      names.push(name.text);
+      const used = references(declarator, info);
+      for (const [i, name] of bound.entries()) add(info, name, value && FUNCTION_VALUES.has(value.type) ? 'function' : 'variable', declarators.length === 1 ? outer : declarator, exported, declarator, name, i * used.refs.length > MAX_TOGETHER ? NOTHING : used);
+      names.push(...bound);
     }
     return names;
   }
@@ -458,9 +481,13 @@ function extract(root: Node, check?: Check): FileInfo {
   if (info.namedExports) {
     const shapes = declaredFields(root);
     const asked = signatures(root, shapes);
+    const enums = enumMembers(root);
     info.signatures = new Map();
+    info.enums = new Map();
     for (const name of info.namedExports.keys()) {
       const local = Object.hasOwn(info.exportAliases, name) ? info.exportAliases[name]! : name;
+      const members = enums.get(local);
+      if (members) info.enums.set(name, members);
       info.namedExports.set(name, shapes.get(local) ?? null);
       const signature = asked.get(local);
       if (signature) info.signatures.set(name, signature);

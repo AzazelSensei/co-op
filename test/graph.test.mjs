@@ -65,6 +65,15 @@ before(async () => {
 
 const names = (path) => graph.file(path).symbols.map((s) => `${s.kind} ${s.name} ${s.startLine}-${s.endLine}${s.exported ? ' exported' : ''}`);
 
+test('a text with an error that holds the parser is given up, one without is read however long it takes', (t) => {
+  // After this line every other costs a hundred times more: 1,000 of them took two seconds.
+  const line = "async function t<>(d,T?'':E?g:(e);.t?``:'';[rn((``:''+you\".'untitled'\"(())``('')\\nRead one with:";
+  const rest = Array.from({ length: 300 }, (_, i) => `const count${i} = (n: number): string => String(n + ${i});`).join('\n');
+  t.mock.method(process, 'cpuUsage', () => ({ user: 1e9, system: 0 }));
+  assert.equal(extract('a.ts', `${line}\n${rest}`), null);
+  assert.equal(extract('a.ts', rest).symbols.length, 300);
+});
+
 test('declarations are read with their kind, lines and members', () => {
   assert.deepEqual(names('src/Toolbar.tsx'), ['function Toolbar 5-7 exported', 'function count 9-9 exported']);
   assert.deepEqual(names('src/store/Store.ts'), [
@@ -84,6 +93,7 @@ test('a change is named after the innermost declaration on its lines', () => {
   assert.deepEqual(symbolsAt(store, [[4, 8]]), ['Store.size', 'Store.add']);
   assert.deepEqual(symbolsAt(store, [[2, 2]]), ['Store'], 'the class line itself is the class');
   assert.deepEqual(symbolsAt(store, [[1, 3]]), ['Store', 'Store.count', TOP_LEVEL], 'imports are top-level code, listed last');
+  assert.deepEqual(symbolsAt(extract('slice.ts', 'const { add, clear } = cart.actions;\n'), [[1, 1]]), ['add', 'clear'], 'each name of a pattern');
 });
 
 test('uses follow imports: relative, aliased, default, namespace and through a barrel', () => {
@@ -764,7 +774,8 @@ test('require() and import() with a literal path are imports; anything else is i
     assert.deepEqual([...info.namedExports.keys()], ['f'], value);
   }
   const destructured = extract('m.js', "export const { f } = require('./lib/a');\n", 'exports');
-  assert.deepEqual([destructured.symbols, [...destructured.namedExports.keys()]], [[], ['*', '?']], 'as before #12');
+  assert.deepEqual(destructured.symbols.map((s) => `${s.name}:${s.exported}:${s.refs}`), ['f:true:import ./lib/a']);
+  assert.deepEqual([...destructured.namedExports.keys()], ['f']);
 });
 
 test('tsconfig: a relative extends is followed, the child wins, and a file takes the nearest config above it', (t) => {
@@ -843,6 +854,48 @@ test('tsconfig: one that only references others takes the paths of the first bes
   assert.equal(money({ ...app, 'web/tsconfig.json': `{ "files": [], ${references} }` }), 'web/src/money.ts');
   assert.equal(money({ ...app, 'web/tsconfig.json': `{ "compilerOptions": { "baseUrl": "." }, ${references} }` }), null, 'its own come first');
   assert.equal(money({ ...app, 'web/tsconfig.json': '{ "references": [{ "path": "../lib/tsconfig.json" }] }', 'lib/tsconfig.json': `{ ${paths} }` }), null, 'one of another folder is for the files there');
+});
+
+test('tsconfig: a Nuxt 4 config referencing .nuxt/tsconfig.app.json resolves ~/ and #shared/ (#738)', (t) => {
+  const nuxtPaths = '{ "compilerOptions": { "paths": { "~/*": ["../app/*"], "#shared/*": ["../shared/*"] } } }';
+  const rootConfig = '{ "files": [], "references": [{ "path": "./.nuxt/tsconfig.app.json" }, { "path": "./.nuxt/tsconfig.server.json" }] }';
+  const resolve = (files, from, specifier, listedFiles = Object.keys(files)) => {
+    const root = mkdtempSync(join(tmpdir(), 'coop-nuxt-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), text);
+    }
+    return resolveAmong(from, specifier, new Set(listedFiles), loadAliases(root, listedFiles));
+  };
+  const rootProject = {
+    'tsconfig.json': rootConfig,
+    '.nuxt/tsconfig.app.json': nuxtPaths,
+    'app/composables/useCart.ts': '',
+    'app/utils/money.ts': '',
+    'shared/types.ts': '',
+  };
+  assert.equal(resolve(rootProject, 'app/composables/useCart.ts', '~/utils/money'), 'app/utils/money.ts');
+  assert.equal(resolve(rootProject, 'app/composables/useCart.ts', '#shared/types'), 'shared/types.ts');
+  const listedWithoutNuxt = Object.keys(rootProject).filter((file) => !file.startsWith('.nuxt/'));
+  assert.equal(resolve(rootProject, 'app/composables/useCart.ts', '~/utils/money', listedWithoutNuxt), 'app/utils/money.ts', 'found on disk even when .nuxt/ is not in git');
+  assert.equal(resolve({ 'tsconfig.json': rootConfig, 'app/composables/useCart.ts': '', 'app/utils/money.ts': '' }, 'app/composables/useCart.ts', '~/utils/money'), null, 'without .nuxt/ it resolves to nothing');
+  const nestedProject = {
+    'web/tsconfig.json': rootConfig,
+    'web/.nuxt/tsconfig.app.json': nuxtPaths,
+    'web/app/composables/useCart.ts': '',
+    'web/app/utils/money.ts': '',
+    'web/shared/types.ts': '',
+  };
+  assert.equal(resolve(nestedProject, 'web/app/composables/useCart.ts', '~/utils/money'), 'web/app/utils/money.ts');
+  assert.equal(resolve(nestedProject, 'web/app/composables/useCart.ts', '#shared/types'), 'web/shared/types.ts');
+  const otherPackage = {
+    'tsconfig.json': '{ "files": [], "references": [{ "path": "./packages/a/tsconfig.json" }] }',
+    'packages/a/tsconfig.json': '{ "compilerOptions": { "paths": { "~/*": ["../../app/*"] } } }',
+    'app/composables/useCart.ts': '',
+    'app/utils/money.ts': '',
+  };
+  assert.equal(resolve(otherPackage, 'app/composables/useCart.ts', '~/utils/money'), null, 'another package config is not taken');
 });
 
 test('an import by the name of a package of the repository leads to its sources (#217)', (t) => {
@@ -1557,6 +1610,65 @@ test('TypeScript: a field a teammate renamed is told where the file takes the va
   ]) assert.deepEqual(await use(code), [], code);
 });
 
+test('TypeScript: a member of an enum that a teammate renamed is told, and never when the name may be something else (#740)', async (t) => {
+  const use = (was, his, code, from = "import { Status } from './status';") => told(t, { 'status.ts': was }, { 'status.ts': his }, 'list.ts', `${from}\n${code}\n`);
+  const was = "export enum Status {\n  Active = 'active', // on\n  Paused = 'paused',\n}\n";
+  const his = was.replace('Active', 'Enabled');
+  const code = 'const isOpen = (s: Status) => s === Status.Active;';
+  assert.deepEqual(await use(was, his, code), ['Status.Active']);
+  assert.deepEqual(await use(was.replace('enum', 'const enum'), his.replace('enum', 'const enum'), code), ['Status.Active']);
+  assert.deepEqual(await use('export enum Status { Active, Paused }\n', 'export enum Status { Enabled, Paused }\n', code), ['Status.Active']);
+  assert.deepEqual(await use('enum S { Active }\nexport { S as Status };\n', 'enum S { Enabled }\nexport { S as Status };\n', code), ['Status.Active']);
+  assert.deepEqual(await use(was, his, 'log(S.Active);', "import { Status as S } from './status';"), ['Status.Active']);
+  assert.deepEqual(await use(was, his, 'log(api.Status.Active);', "import * as api from './status';"), []);
+  assert.deepEqual(await use(was, was.replace('Paused', 'Held'), 'log(Status[Status.Active]);'), []);
+  for (const other of [
+    "export const Status = { Enabled: 'enabled' } as const;\n",
+    "export type Status = 'enabled' | 'paused';\n",
+    "export { Status } from './other';\n",
+    was.replace('Active', "'Active'"),
+    was.replace('Active', "['Active']"),
+    `${his}export enum Status { Active = 'on' }\n`,
+    `${his}namespace Status { export const Active = Status.Enabled; }\n`,
+    `export namespace Status { export const Active = 1; }\n${his}`,
+    `${his}export declare namespace Status { const Active: 1; }\n`,
+    his.replace('enum', 'declare enum'),
+  ]) assert.deepEqual(await use(was, other, code), [], other);
+  assert.deepEqual(await use(was.replace('enum', 'declare enum'), his.replace('enum', 'declare enum'), code), []);
+  for (const hidden of [
+    'function f(Status: any) { return Status.Active; }',
+    'const f = Status => Status.Active;',
+    'const f = ({ a: Status = 1 }) => Status.Active;',
+    'function f() { log(Status.Active); { var Status = g(); } }',
+    'function f() { class Status { static Active = 1 } return Status.Active; }',
+    'function f() { enum Status { Active } return Status.Active; }',
+    'const f = function Status() { return Status.Active; };',
+    'for (const Status of all) log(Status.Active);',
+    'for (let Status = g(); ;) log(Status.Active);',
+    'try {} catch (Status) { log(Status.Active); }',
+    'namespace A { import Status = B.Status; log(Status.Active); }',
+  ]) assert.deepEqual(await use(was, his, hidden), [], hidden);
+  // Of an interface and a constant of one name, `Item.parse` is the constant's.
+  const item = 'export interface Item { parse: string }\nexport const Item = { parse() {} };\n';
+  assert.deepEqual(await use(item, item.replace('parse:', 'text:'), 'Item.parse();', "import { Item } from './status';"), []);
+  assert.deepEqual(await use(item, item.replace('parse:', 'text:'), 'const f = (i: Item) => i.parse;', "import { Item } from './status';"), ['Item.parse']);
+});
+
+test('TypeScript, JavaScript: a name exported with a pattern is told when a teammate removed it, as is any other name of that file (#739)', async (t) => {
+  const use = (name, slice, his) => told(t, { 'slice.ts': slice }, { 'slice.ts': his }, 'Cart.tsx', `import { ${name} } from './slice';\n${name};\n`);
+  for (const pattern of ['{ addItem, clear }', '{ a: addItem }', '{ addItem = 1 }', '{ a: addItem = 1 }', '{ a: { addItem } }', '{ [key]: addItem }', '{ a, ...addItem }', '[Provider, addItem]', '[, { addItem }]', '[addItem = 1]', '[a, ...addItem]']) {
+    const slice = `export const ${pattern} = cart.actions;\nexport function selectTotal() {}\n`;
+    assert.deepEqual(await use('addItem', slice, slice.replace('addItem', 'addToCart')), ['addItem'], pattern);
+    assert.deepEqual(await use('selectTotal', slice, slice.replace('selectTotal', 'selectSum')), ['selectTotal'], pattern);
+    assert.deepEqual(await use('selectTotal', slice, slice.replace('addItem', 'addToCart')), [], pattern);
+  }
+  const slice = 'export const { addItem } = cart.actions;\n';
+  for (const his of ['export const addItem = cart.actions.addItem;\n', 'const { addItem } = cart.actions;\nexport { addItem };\n', "export { addItem } from './cart';\n", "export * from 'cart';\n", 'export const { addToCart, = cart.actions;\n']) assert.deepEqual(await use('addItem', slice, his), [], his);
+  const own = extract('slice.ts', "const { load } = store;\nconst { save } = require('./api');\nexport const { all } = store;\n", 'exports');
+  assert.deepEqual(own.symbols.map((symbol) => `${symbol.name} ${symbol.exported}`), ['load false', 'all true']);
+  assert.deepEqual([own.imports.map((item) => `${item.local} ${item.from}`), [...own.namedExports.keys()]], [['save ./api'], ['all']]);
+});
+
 test('TypeScript, Go: an argument too many is told where it is asked for, and only where the compiler would (#369)', async (t) => {
   const ts = (was, now, code) => told(t, { 'fmt.ts': `export ${was}\n` }, { 'fmt.ts': `export ${now}\n` }, 'show.ts', `import { fmt } from './fmt';\n${code}\n`, true);
   const [one, two] = ['function fmt(v: number) {}', 'function fmt(v: number, unit?: string) {}'];
@@ -1813,6 +1925,7 @@ test('a file eight times as large takes about eight times as long to read, whate
     'callbacks in callbacks': ['a.ts', 'imports', 250, inside(`${Q}function f(a: Q[]) { `, 'a.map(a => ', 'a.b', ')', '}')],
     'elements in elements': ['a.tsx', 'imports', 800, inside(`${Q}let a = `, '<Q a="1">', '', '</Q>')],
     'calls in calls': ['a.ts', 'names', 250, inside(`${Q}let a = `, 'q(', '1', ')')],
+    'a TypeScript pattern with many names': ['a.ts', 'exports', 250, lines('export const { ', (i) => `a${i} = b${i}, `, '} = q;')],
     'a require in a require': ['a.ts', undefined, 400, inside('let a = ', "f(require('./a'), ", '1', ')')],
     'CommonJS exports set to one another': ['a.js', 'exports', 60, inside('', 'module.exports = exports = ', '{ a }', '')],
     'CommonJS exports in functions in functions': ['a.js', 'exports', 400, inside('', 'function f() { exports.a = 1; ', '', '}')],
